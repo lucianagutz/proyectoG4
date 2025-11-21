@@ -2,6 +2,7 @@ from rest_framework import serializers
 from .models import Alquiler, DetAlquiler
 from incidentes.models import Incidente
 from decimal import Decimal
+from django.db.models import Sum
 
 
 class DetAlquilerSerializer(serializers.ModelSerializer):
@@ -16,19 +17,19 @@ class AlquilerSerializer(serializers.ModelSerializer):
     items = DetAlquilerSerializer(many=True, read_only=True)
     incidentes_abiertos = serializers.SerializerMethodField()
     
-    # ✅ CAMPOS CALCULADOS
+    # CAMPOS CALCULADOS
     cliente_nombre = serializers.SerializerMethodField()
     monto_total = serializers.SerializerMethodField()
     garantia_monto = serializers.SerializerMethodField()
     
-    # 🆕 NUEVOS CAMPOS DE PAGOS
+    # CAMPOS DE PAGOS
     total_pagos = serializers.SerializerMethodField()
     saldo_pendiente = serializers.SerializerMethodField()
     garantia_pagada = serializers.SerializerMethodField()
     garantia_saldo_pendiente = serializers.SerializerMethodField()
     saldo_total_pendiente = serializers.SerializerMethodField()
 
-    # 👉 PARA ENTREGAS (copiados desde Pedido)
+    # PARA ENTREGAS
     direccion_evento = serializers.SerializerMethodField()
     tipo_entrega = serializers.SerializerMethodField()
     fecha_hora_evento = serializers.SerializerMethodField()
@@ -37,17 +38,12 @@ class AlquilerSerializer(serializers.ModelSerializer):
         model = Alquiler
         fields = (
             'id', 'estado', 'cliente', 'cliente_fk', 'pedido', 'creado_en', 'items',
-            # garantía
             'garantia_estado', 'garantia_monto_cobrado', 'garantia_metodo',
             'garantia_nota', 'garantia_fecha_cobro',
-            # incidentes
             'incidentes_abiertos',
-            # ✅ CAMPOS EXISTENTES
             'cliente_nombre', 'monto_total', 'garantia_monto',
-            # 🆕 NUEVOS CAMPOS DE PAGOS
             'total_pagos', 'saldo_pendiente',
             'garantia_pagada', 'garantia_saldo_pendiente', 'saldo_total_pendiente',
-            # 👉 PARA ENTREGAS
             'direccion_evento', 'tipo_entrega', 'fecha_hora_evento',
         )
         read_only_fields = ('garantia_fecha_cobro',)
@@ -59,64 +55,75 @@ class AlquilerSerializer(serializers.ModelSerializer):
         ).count()
 
     def get_cliente_nombre(self, obj):
-        """
-        Retorna el nombre del cliente desde cliente_fk o desde el campo texto 'cliente'
-        """
         if obj.cliente_fk:
             return obj.cliente_fk.nombre
         return obj.cliente or "Sin cliente"
 
     def get_monto_total(self, obj):
-        """
-        Calcula el total del alquiler sumando (cantidad × precio_unit) de todos los items
-        """
+        """Calcula el total del alquiler sumando todos los items"""
         total = Decimal('0')
         for item in obj.items.all():
             total += Decimal(str(item.cantidad)) * Decimal(str(item.precio_unit))
         return float(total)
 
     def get_garantia_monto(self, obj):
-        """
-        Obtiene el monto de garantía desde:
-        1. El campo garantia_monto_cobrado del alquiler (si existe)
-        2. El pedido vinculado (pedido.garantia_monto)
-        3. Retorna 0 si no hay ninguno
-        """
+        """Obtiene el monto de garantía"""
         if obj.garantia_monto_cobrado:
             return float(obj.garantia_monto_cobrado)
-        
-        if obj.pedido and hasattr(obj.pedido, 'garantia_monto') and obj.pedido.garantia_monto:
+        if obj.pedido and obj.pedido.garantia_monto:
             return float(obj.pedido.garantia_monto)
-        
         return 0.0
 
-    # 🆕 MÉTODOS DE PAGOS
+    # ============================================================
+    # 🔥 MÉTODOS DE PAGOS CORREGIDOS - BUSCA EN PEDIDO + ALQUILER
+    # ============================================================
 
     def get_total_pagos(self, obj):
         """
-        Suma todos los pagos realizados del alquiler (SALDO + SEÑA).
-        NO incluye garantía.
+        Suma todos los pagos de SENIA + SALDO del PEDIDO y del ALQUILER.
+        También incluye el campo legacy pedido.senia si no hay pago SENIA registrado.
         """
-        from django.db.models import Sum
+        from pagos.models import Pago
         
-        # Si el alquiler está vinculado a un pedido, usar los pagos del pedido
+        total = Decimal('0')
+        tiene_pago_senia = False
+        
+        # 1) Pagos del PEDIDO (seña + saldos pagados ahí)
         if obj.pedido:
-            pagos = obj.pedido.pagos.filter(
+            pagos_pedido = Pago.objects.filter(
+                pedido=obj.pedido,
                 tipo_pago__in=['SENIA', 'SALDO'],
                 sentido='INGRESO'
-            ).aggregate(total=Sum('monto'))['total']
-            return float(pagos or Decimal('0'))
+            )
+            
+            # Verificar si ya hay un pago de seña registrado
+            tiene_pago_senia = pagos_pedido.filter(tipo_pago='SENIA').exists()
+            
+            pagos_total = pagos_pedido.aggregate(t=Sum('monto'))['t']
+            total += pagos_total or Decimal('0')
+            
+            # 🔥 Si NO hay pago SENIA pero SÍ hay seña en el campo antiguo, sumarla
+            if not tiene_pago_senia and obj.pedido.senia and obj.pedido.senia > 0:
+                total += Decimal(str(obj.pedido.senia))
         
-        # Si no hay pedido, buscar pagos directos del alquiler
-        pagos = obj.pagos.filter(
+        # 2) Pagos directos del ALQUILER (saldos pagados aquí)
+        pagos_alquiler = Pago.objects.filter(
+            alquiler=obj,
             tipo_pago__in=['SENIA', 'SALDO', 'ALQUILER'],
             sentido='INGRESO'
-        ).aggregate(total=Sum('monto'))['total']
-        return float(pagos or Decimal('0'))
+        )
+        # Excluir los que YA tienen pedido (para no duplicar)
+        if obj.pedido:
+            pagos_alquiler = pagos_alquiler.exclude(pedido=obj.pedido)
+        
+        pagos_alq_total = pagos_alquiler.aggregate(t=Sum('monto'))['t']
+        total += pagos_alq_total or Decimal('0')
+        
+        return float(total)
 
     def get_saldo_pendiente(self, obj):
         """
-        Saldo pendiente del alquiler = Total - Pagos realizados
+        Saldo pendiente = Total del alquiler - Todos los pagos (pedido + alquiler)
         """
         total = Decimal(str(self.get_monto_total(obj)))
         pagado = Decimal(str(self.get_total_pagos(obj)))
@@ -125,44 +132,50 @@ class AlquilerSerializer(serializers.ModelSerializer):
 
     def get_garantia_pagada(self, obj):
         """
-        Cuánto se ha pagado de la garantía
+        Cuánto se ha pagado de la garantía (del pedido + del alquiler)
         """
-        from django.db.models import Sum
+        from pagos.models import Pago
         
-        # Buscar pagos de garantía del pedido si existe
+        total = Decimal('0')
+        
+        # 1) Pagos de garantía del PEDIDO
         if obj.pedido:
-            pagos = obj.pedido.pagos.filter(
+            pagos_pedido = Pago.objects.filter(
+                pedido=obj.pedido,
                 tipo_pago='GARANTIA',
                 sentido='INGRESO'
-            ).aggregate(total=Sum('monto'))['total']
-            return float(pagos or Decimal('0'))
+            ).aggregate(t=Sum('monto'))['t']
+            total += pagos_pedido or Decimal('0')
         
-        # Si no hay pedido, buscar pagos directos del alquiler
-        pagos = obj.pagos.filter(
+        # 2) Pagos de garantía del ALQUILER
+        pagos_alquiler = Pago.objects.filter(
+            alquiler=obj,
             tipo_pago='GARANTIA',
             sentido='INGRESO'
-        ).aggregate(total=Sum('monto'))['total']
-        return float(pagos or Decimal('0'))
+        )
+        # Excluir los que YA tienen pedido (para no duplicar)
+        if obj.pedido:
+            pagos_alquiler = pagos_alquiler.exclude(pedido=obj.pedido)
+        
+        pagos_alq_total = pagos_alquiler.aggregate(t=Sum('monto'))['t']
+        total += pagos_alq_total or Decimal('0')
+        
+        return float(total)
 
     def get_garantia_saldo_pendiente(self, obj):
-        """
-        Cuánto falta pagar de la garantía
-        """
+        """Cuánto falta pagar de la garantía"""
         garantia_monto = Decimal(str(self.get_garantia_monto(obj)))
         garantia_pagada = Decimal(str(self.get_garantia_pagada(obj)))
         pendiente = garantia_monto - garantia_pagada
         return float(max(pendiente, Decimal('0')))
 
     def get_saldo_total_pendiente(self, obj):
-        """
-        Saldo total pendiente = Saldo del alquiler + Saldo de garantía
-        Este es el número que debe mostrarse en el estado de pagos
-        """
+        """Saldo total pendiente = Saldo del alquiler + Saldo de garantía"""
         saldo = Decimal(str(self.get_saldo_pendiente(obj)))
         garantia = Decimal(str(self.get_garantia_saldo_pendiente(obj)))
         return float(saldo + garantia)
 
-    # 👉 MÉTODOS PARA ENTREGAS
+    # MÉTODOS PARA ENTREGAS
 
     def get_direccion_evento(self, obj):
         if obj.pedido and hasattr(obj.pedido, "direccion_evento"):
@@ -175,12 +188,13 @@ class AlquilerSerializer(serializers.ModelSerializer):
         return None
 
     def get_fecha_hora_evento(self, obj):
-        if obj.pedido and hasattr(obj.pedido, "fecha_hora_evento") and obj.pedido.fecha_hora_evento:
+        if obj.pedido and obj.pedido.fecha_hora_evento:
             return obj.pedido.fecha_hora_evento
         return None
 
 
-# === Validaciones de garantía para actualización simple (sin cobro)
+# === Otros serializers sin cambios ===
+
 class AlquilerGarantiaUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Alquiler
